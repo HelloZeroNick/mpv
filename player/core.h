@@ -692,9 +692,6 @@ bool recover_video_output(struct MPContext *mpctx);
 void schedule_recovery(struct MPContext *mpctx, enum stream_type type);
 // Forgets the backoff of a retry once the output is working again.
 void note_output_healthy(struct MPContext *mpctx, enum stream_type type);
-// Reopens the current entry from the idle loop to retry a failed output. No-op
-// unless a retry is pending and the file has been fully torn down.
-void recover_idle_reopen(struct MPContext *mpctx);
 void reinit_video_chain_src(struct MPContext *mpctx, struct track *track);
 int reinit_video_filters(struct MPContext *mpctx);
 void write_video(struct MPContext *mpctx);

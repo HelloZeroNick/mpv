@@ -1337,10 +1337,6 @@ void mp_idle(struct MPContext *mpctx)
     update_osd_msg(mpctx);
     handle_osd_redraw(mpctx);
 
-    // A keep-open end of file tears the file down and lands here, where
-    // run_playloop() no longer runs. Recovering means reopening the entry, not
-    // rebuilding a chain, so this is a separate path from the playloop hook.
-    recover_idle_reopen(mpctx);
 }
 
 // Waiting for the slave master to send us a new file to play.
