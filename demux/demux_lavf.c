@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <string.h>
+#include <strings.h>
 #include <errno.h>
 #include <assert.h>
 
@@ -47,6 +48,7 @@
 #include "misc/bstr.h"
 #include "misc/charset_conv.h"
 #include "misc/thread_tools.h"
+#include "osdep/timer.h"
 
 #include "stream/stream.h"
 #include "demux.h"
@@ -1211,6 +1213,25 @@ fail:
     return -1;
 }
 
+// Whether the source is a network protocol, whose read errors are usually
+// transient rather than marking the end of the content.
+static bool demuxer_is_networked(struct demuxer *demux)
+{
+    const char *url = demux->filename;
+    if (!url || !url[0])
+        return false;
+    const char *network_schemes[] = {
+        "http://", "https://", "rtmp://", "rtmps://", "rtsp://", "rtsps://",
+        "mms://", "mmsh://", "ftp://", "ftps://", "sftp://", "srt://",
+        "rist://", "udp://", "tcp://", "rtp://", NULL,
+    };
+    for (int n = 0; network_schemes[n]; n++) {
+        if (!strncasecmp(url, network_schemes[n], strlen(network_schemes[n])))
+            return true;
+    }
+    return false;
+}
+
 static bool demux_lavf_read_packet(struct demuxer *demux,
                                    struct demux_packet **mp_pkt)
 {
@@ -1225,6 +1246,35 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
         if (r == AVERROR_EOF)
             return false;
         MP_WARN(demux, "error reading packet: %s.\n", av_err2str(r));
+        // Network transports fail transiently all the time (a dropped
+        // connection, a timeout on a stalled socket). Reporting that as an EOF
+        // ends the stream for good: with --keep-open the chains survive the
+        // EOF, so the player sits on a silently dead output instead of
+        // reconnecting. For those sources wait and retry instead of counting
+        // towards the fatal limit.
+        if (demuxer_is_networked(demux)) {
+            if (priv->retry_counter >= 10) {
+                MP_ERR(demux, "...network source gave up after %d retries.\n",
+                       priv->retry_counter);
+                return false;
+            }
+            priv->retry_counter += 1;
+            // Back off so a flapping connection does not spin this thread.
+            // The sleep happens here rather than in the demuxer loop because
+            // this is the thread that owns the I/O: it is already blocked on
+            // it, the delay is short, and demux_cancel_test() below keeps a
+            // teardown from waiting it out.
+            int64_t delay = priv->retry_counter <= 3 ? 1 :
+                            priv->retry_counter <= 6 ? 2 : 3;
+            MP_WARN(demux, "...retrying network read in %ds (%d/10).\n",
+                    (int)delay, priv->retry_counter);
+            for (int i = 0; i < delay * 10; i++) {
+                if (demux_cancel_test(demux))
+                    return false;
+                mp_sleep_ns(MP_TIME_MS_TO_NS(100));
+            }
+            return true;
+        }
         if (priv->retry_counter >= 10) {
             MP_ERR(demux, "...treating it as fatal error.\n");
             return false;

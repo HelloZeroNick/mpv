@@ -291,12 +291,23 @@ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track)
     reset_video_state(mpctx);
     term_osd_clear_subs(mpctx);
 
+    // Deliberately no note_output_healthy() here: creating the chain does not
+    // mean the output works. The VO is reconfigured with the first frame later
+    // (write_video -> vo_reconfig2), and that is where a failure actually
+    // shows up. Declaring success now would clear the retry backoff right
+    // before that failure, turning the recovery into a busy loop.
+
     return;
 
 err_out:
     uninit_video_chain(mpctx);
     error_on_track(mpctx, track);
     handle_force_window(mpctx, true);
+    // Deliberately not scheduled here. This path means the chain could not be
+    // built at all (no decoder, an unusable VO, a filter graph that refuses
+    // the format), and re-running it changes nothing, so retrying would just
+    // repeat the same failure on a timer. The failure worth retrying is the
+    // reconfiguration in write_video(), which happens once the surface exists.
 }
 
 // Try to refresh the video by doing a precise seek to the currently displayed
@@ -1198,6 +1209,10 @@ void write_video(struct MPContext *mpctx)
         int vo_r = vo_reconfig2(vo, mpctx->next_frames[0]);
         if (vo_r < 0) {
             mpctx->error_playing = MPV_ERROR_VO_INIT_FAILED;
+            // The surface may not have had a size yet, which is transient on a
+            // platform whose window is created asynchronously. Retry rather
+            // than tearing the chain down for good.
+            schedule_recovery(mpctx, STREAM_VIDEO);
             goto error;
         }
         mp_notify(mpctx, MPV_EVENT_VIDEO_RECONFIG, NULL);
@@ -1293,6 +1308,9 @@ void write_video(struct MPContext *mpctx)
             vo_wait_frame(vo);
             MP_VERBOSE(mpctx, "first video frame after restart shown\n");
         }
+        // A frame reached the screen: the output demonstrably works, so any
+        // retry backoff accumulated before is no longer needed.
+        note_output_healthy(mpctx, STREAM_VIDEO);
     }
 
     mp_notify(mpctx, MPV_EVENT_TICK, NULL);

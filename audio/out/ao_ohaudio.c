@@ -66,6 +66,12 @@ struct priv {
     // Watchdog bookkeeping, all owned by the watchdog thread.
     atomic_bool watchdog_exit;
     atomic_ullong last_start_retry_ns;
+    // Set once a reload was requested for the current outage; cleared when the
+    // driver is asked to start again.
+    atomic_bool reload_requested;
+    // When last_write_ns was first observed as 0 after a failed start, so the
+    // watchdog can still measure a stall in that case.
+    atomic_ullong last_zero_ns;
     mp_thread watchdog_thread;
     bool watchdog_valid;
 };
@@ -123,9 +129,25 @@ static MP_THREAD_VOID watchdog_thread(void *arg)
         // still invoked with silence-padded buffers, so a silent callback
         // uniquely means the audio service stopped pulling data while mpv
         // believes we are playing.
+        //
+        // A zero reference means the driver was asked to start and that start
+        // failed (see start()). Treating it as "nothing to check" would leave
+        // the driver permanently silent, which is the exact failure this
+        // watchdog is meant to repair, so measure the stall from the moment we
+        // first saw the zero instead.
         unsigned long long last = atomic_load(&p->last_write_ns);
-        if (!last)
-            continue;
+        if (!last) {
+            unsigned long long zero_since =
+                atomic_load(&p->last_zero_ns);
+            if (!zero_since) {
+                atomic_store(&p->last_zero_ns,
+                             (unsigned long long)mp_time_ns());
+                continue;
+            }
+            last = zero_since;
+        } else {
+            atomic_store(&p->last_zero_ns, 0);
+        }
         int64_t stall = mp_time_ns() - (int64_t)last;
         if (stall < WATCHDOG_STALL_START)
             continue;
@@ -141,24 +163,33 @@ static MP_THREAD_VOID watchdog_thread(void *arg)
             stall < WATCHDOG_STALL_RELOAD)
             continue;
 
-        // A very long outage means every in-place recovery is exhausted (or
-        // impossible): ask the core to rebuild the whole audio output chain.
+        // A very long outage usually means every in-place recovery is
+        // exhausted: ask the core to rebuild the whole audio output chain.
         // Reload re-creates the renderer, which also re-requests audio focus,
         // so it recovers even when the stream died server-side.
         if (stall >= WATCHDOG_STALL_RELOAD) {
-            MP_ERR(ao, "Audio output stalled for %.1fs, requesting AO reload.\n",
-                   stall / 1e9);
-            ao_request_reload(ao);
-            // The core will uninit this AO soon; stop watchdog actions until
-            // then by pretending we are paused.
-            atomic_store(&p->user_paused, true);
-            continue;
+            // Reload is requested at most once per outage: uninit() destroys
+            // this instance, and a second request would only be coalesced.
+            //
+            // Do not pretend to be user-paused here: that flag means "the
+            // player wants silence", and only a new start()/set_pause() clears
+            // it. If the core never processes the reload (it does not while
+            // idle, e.g. on a keep-open still frame) the watchdog would stay
+            // silent for the rest of the file.
+            if (!atomic_exchange(&p->reload_requested, true)) {
+                MP_ERR(ao, "Audio output stalled for %.1fs, requesting AO reload.\n",
+                       stall / 1e9);
+                ao_request_reload(ao);
+            }
+            // Fall through to the in-place restart below. That covers the case
+            // where the reload is never processed: the renderer is restarted
+            // directly instead of waiting for a rebuild that does not come.
         }
 
-        // Otherwise try a throttled in-place restart first: the audio service
-        // refuses focus requests from a frozen/backgrounded app, so keep
-        // retrying while the app stays in the background; it succeeds right
-        // after returning to the foreground.
+        // Throttled in-place restart. The audio service refuses focus requests
+        // from a frozen/backgrounded app, so this keeps retrying while the app
+        // stays in the background and succeeds right after returning to the
+        // foreground. It is also what covers a reload the core never processes.
         unsigned long long last_retry = atomic_load(&p->last_start_retry_ns);
         if (mp_time_ns() - (int64_t)last_retry >= WATCHDOG_RETRY_INTERVAL) {
             atomic_store(&p->last_start_retry_ns, (unsigned long long)mp_time_ns());
@@ -486,13 +517,24 @@ static bool set_pause(struct ao *ao, bool paused)
             OH_AudioRenderer_Pause(p->renderer);
     } else {
         atomic_store(&p->started, true);
-        atomic_store(&p->last_write_ns, 0);
+        // A fresh start begins a fresh outage window: the write callback has
+        // not run yet, so the watchdog uses this as its reference until it
+        // does. Clearing it to 0 would leave the watchdog unable to tell
+        // "not started yet" from "started but silent" and it would skip the
+        // very case it exists for (Start() failing on the way back from the
+        // background).
+        atomic_store(&p->last_write_ns, (unsigned long long)mp_time_ns());
+        atomic_store(&p->reload_requested, false);
         p->last_query = 0;
         if (p->renderer) {
             OH_AudioStream_Result res = OH_AudioRenderer_Start(p->renderer);
-            if (res != AUDIOSTREAM_SUCCESS)
+            if (res != AUDIOSTREAM_SUCCESS) {
                 MP_ERR(ao, "Fail to start audio renderer: error code %d.\n",
                        res);
+                // Backdate the reference so the watchdog notices the silence
+                // on its next tick instead of trusting a start that failed.
+                atomic_store(&p->last_write_ns, 0);
+            }
         }
     }
     return true;
@@ -504,12 +546,17 @@ static void start(struct ao* ao)
 
     atomic_store(&p->user_paused, false);
     atomic_store(&p->started, true);
-    atomic_store(&p->last_write_ns, 0);
+    atomic_store(&p->reload_requested, false);
+    // See set_pause(): a non-zero reference lets the watchdog detect a start
+    // that went nowhere.
+    atomic_store(&p->last_write_ns, (unsigned long long)mp_time_ns());
     p->last_query = 0;
     if (p->renderer) {
         OH_AudioStream_Result res = OH_AudioRenderer_Start(p->renderer);
-        if (res != AUDIOSTREAM_SUCCESS)
+        if (res != AUDIOSTREAM_SUCCESS) {
             MP_ERR(ao, "Fail to start audio renderer: error code %d.\n", res);
+            atomic_store(&p->last_write_ns, 0);
+        }
     }
 }
 

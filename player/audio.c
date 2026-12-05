@@ -491,6 +491,11 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
 
         MP_ERR(mpctx, "Could not open/initialize audio device -> no sound.\n");
         mpctx->error_playing = MPV_ERROR_AO_INIT_FAILED;
+        // The device may simply be busy, or the app may have been in the
+        // background when it asked for focus. Arm a bounded retry before the
+        // track is deselected: after error_on_track() there is nothing left to
+        // recover from.
+        schedule_recovery(mpctx, STREAM_AUDIO);
         goto init_error;
     }
 
@@ -514,6 +519,9 @@ static int reinit_audio_filters_and_output(struct MPContext *mpctx)
     // Almost nonsensical hack to deal with certain format change scenarios.
     if (mpctx->audio_status == STATUS_PLAYING)
         ao_start(mpctx->ao);
+
+    // The output opened: drop any retry backoff accumulated before.
+    note_output_healthy(mpctx, STREAM_AUDIO);
 
     mp_wakeup_core(mpctx);
     mp_notify(mpctx, MPV_EVENT_AUDIO_RECONFIG, NULL);

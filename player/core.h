@@ -336,6 +336,24 @@ typedef struct MPContext {
 
     enum playback_status video_status, audio_status;
     bool restart_complete;
+
+    // Output recovery. mpv tears an output chain down for good when it cannot
+    // be initialised, which strands playback with a silent or blank output and
+    // no way back: a failed audio open deselects the track, and a failed video
+    // reconfiguration deselects the video track. Neither is retried, because
+    // nothing in the core knows they might succeed later.
+    //
+    // The timestamps below drive a bounded retry of those two failures.
+    // `recover_next_attempt` is the earliest time the next attempt may run;
+    // the counters feed the backoff and are reset once playback makes progress.
+    double recover_audio_at;
+    double recover_video_at;
+    int recover_audio_attempts;
+    int recover_video_attempts;
+    // Set while a recovery is in flight, so a failure that happens *during* the
+    // attempt is not mistaken for a fresh one.
+    bool recover_audio_busy;
+    bool recover_video_busy;
     int play_dir;
     // Factors to multiply with opts->playback_speed to get the total audio or
     // video speed (usually 1.0, but can be set to by the sync code).
@@ -666,6 +684,14 @@ bool update_subtitles(struct MPContext *mpctx, double video_pts);
 void reset_video_state(struct MPContext *mpctx);
 int init_video_decoder(struct MPContext *mpctx, struct track *track);
 void reinit_video_chain(struct MPContext *mpctx);
+// Retries a failed audio/video output initialisation. Called from the playloop;
+// returns true if it started an attempt this iteration.
+bool recover_audio_output(struct MPContext *mpctx);
+bool recover_video_output(struct MPContext *mpctx);
+// Arms a retry of the named stream's output. No-op when one is already pending.
+void schedule_recovery(struct MPContext *mpctx, enum stream_type type);
+// Forgets the backoff of a retry once the output is working again.
+void note_output_healthy(struct MPContext *mpctx, enum stream_type type);
 void reinit_video_chain_src(struct MPContext *mpctx, struct track *track);
 int reinit_video_filters(struct MPContext *mpctx);
 void write_video(struct MPContext *mpctx);

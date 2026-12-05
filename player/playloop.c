@@ -1269,6 +1269,12 @@ void run_playloop(struct MPContext *mpctx)
     if (mpctx->lavfi && mp_filter_has_failed(mpctx->lavfi))
         mpctx->stop_play = AT_END_OF_FILE;
 
+    // Retry a failed output initialisation before feeding the outputs: a
+    // recovery that succeeds in this iteration lets the rest of the loop
+    // operate on a working chain instead of on nothing.
+    recover_audio_output(mpctx);
+    recover_video_output(mpctx);
+
     fill_audio_out_buffers(mpctx);
     write_video(mpctx);
 
