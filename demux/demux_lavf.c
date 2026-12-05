@@ -21,7 +21,6 @@
 #include <limits.h>
 #include <stdbool.h>
 #include <string.h>
-#include <strings.h>
 #include <errno.h>
 #include <assert.h>
 
@@ -1213,25 +1212,6 @@ fail:
     return -1;
 }
 
-// Whether the source is a network protocol, whose read errors are usually
-// transient rather than marking the end of the content.
-static bool demuxer_is_networked(struct demuxer *demux)
-{
-    const char *url = demux->filename;
-    if (!url || !url[0])
-        return false;
-    const char *network_schemes[] = {
-        "http://", "https://", "rtmp://", "rtmps://", "rtsp://", "rtsps://",
-        "mms://", "mmsh://", "ftp://", "ftps://", "sftp://", "srt://",
-        "rist://", "udp://", "tcp://", "rtp://", NULL,
-    };
-    for (int n = 0; network_schemes[n]; n++) {
-        if (!strncasecmp(url, network_schemes[n], strlen(network_schemes[n])))
-            return true;
-    }
-    return false;
-}
-
 static bool demux_lavf_read_packet(struct demuxer *demux,
                                    struct demux_packet **mp_pkt)
 {
@@ -1252,7 +1232,9 @@ static bool demux_lavf_read_packet(struct demuxer *demux,
         // EOF, so the player sits on a silently dead output instead of
         // reconnecting. For those sources wait and retry instead of counting
         // towards the fatal limit.
-        if (demuxer_is_networked(demux)) {
+        // demuxer->is_network is set from the stream's own flag, so it covers
+        // every protocol and any redirection, unlike matching on the URL.
+        if (demux->is_network) {
             if (priv->retry_counter >= 10) {
                 MP_ERR(demux, "...network source gave up after %d retries.\n",
                        priv->retry_counter);
