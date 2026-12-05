@@ -22,6 +22,7 @@
 
 #include "common/common.h"
 #include "common/msg.h"
+#include "common/playlist.h"
 #include "osdep/timer.h"
 
 // Retry of a failed output initialisation.
@@ -91,23 +92,39 @@ void schedule_recovery(struct MPContext *mpctx, enum stream_type type)
 // current_track, which is exactly what was cleared.
 static bool recovery_worth_trying(struct MPContext *mpctx, enum stream_type type)
 {
-    if (!mpctx->playback_initialized || !mpctx->demuxer)
-        return false;
-    // The caller asked for this media to have no such stream; that is not a
-    // failure and must not be undone.
-    if (mpctx->opts->stream_id[0][type] == -2)
-        return false;
-    if (mpctx->stop_play)
-        return false;
-    bool have_stream = false;
-    for (int n = 0; n < mpctx->num_tracks; n++) {
-        struct track *track = mpctx->tracks[n];
-        if (track->type == type && track->stream) {
-            have_stream = true;
-            break;
+    // Two recovery modes, depending on where the failure left us:
+    //
+    // * playback still initialised (chain torn down, track deselected, but the
+    //   file is open): re-select the track, which re-creates the chain.
+    // * playback no longer initialised -- a keep-open end of file fully tears
+    //   the file down and returns to the idle loop, where run_playloop() does
+    //   not run. Then the only recovery is to reopen the file, handled by
+    //   recover_idle_reopen() instead of this path.
+    if (mpctx->playback_initialized && mpctx->demuxer) {
+        if (mpctx->opts->stream_id[0][type] == -2)
+            return false;
+        bool have_stream = false;
+        for (int n = 0; n < mpctx->num_tracks; n++) {
+            struct track *track = mpctx->tracks[n];
+            if (track->type == type && track->stream) {
+                have_stream = true;
+                break;
+            }
         }
+        return have_stream;
     }
-    return have_stream;
+    return false;
+}
+
+// Whether the file reached its end and was fully torn down. In that state
+// recover_audio_output()/recover_video_output() have nothing to act on, but the
+// current playlist entry is still known, so reopening the file is the only
+// recovery that exists.
+static bool idle_reopen_wanted(struct MPContext *mpctx)
+{
+    return mpctx->playback_initialized || !mpctx->demuxer || mpctx->stop_play
+               ? false
+               : !!(mpctx->playlist && mpctx->playlist->current);
 }
 
 static bool run_recovery(struct MPContext *mpctx, enum stream_type type)
@@ -200,6 +217,47 @@ void note_output_healthy(struct MPContext *mpctx, enum stream_type type)
         reset_recovery(&mpctx->recover_video_at,
                        &mpctx->recover_video_attempts);
     }
+}
+
+// A keep-open end of file tears the whole file down and leaves the player in
+// the idle loop, where run_playloop() does not run. The only recovery there is
+// to reopen the current entry: the demuxer and both chains are gone, so there
+// is no chain left to rebuild.
+//
+// Reopening is gated on a pending retry so it only happens when an earlier
+// output failure was the reason the file ended, and it backs off like every
+// other recovery. Resetting the counter afterwards matches what a successful
+// in-playback recovery does.
+static void recover_idle_reopen(struct MPContext *mpctx)
+{
+    if (mpctx->recover_audio_at <= 0 && mpctx->recover_video_at <= 0)
+        return;
+    if (!idle_reopen_wanted(mpctx))
+        return;
+
+    double at = MPMAX(mpctx->recover_audio_at, mpctx->recover_video_at);
+    if (mp_time_sec() < at)
+        return;
+
+    struct playlist_entry *entry = mpctx->playlist->current;
+    if (!entry || !entry->filename)
+        return;
+
+    int attempts = MPMAX(mpctx->recover_audio_attempts,
+                         mpctx->recover_video_attempts);
+    MP_WARN(mpctx, "Reopening the current file to retry output initialisation "
+            "(attempt %d).\n", attempts + 1);
+
+    // Keep the attempt counters: the next failure arms its retry from them, so
+    // a permanently broken output backs off to the 30s ceiling instead of
+    // reopening the file every second forever. Only the timestamps are cleared,
+    // because the next failure re-arms from scratch.
+    reset_recovery(&mpctx->recover_audio_at, &mpctx->recover_audio_attempts);
+    reset_recovery(&mpctx->recover_video_at, &mpctx->recover_video_attempts);
+    mpctx->recover_audio_attempts = attempts;
+    mpctx->recover_video_attempts = attempts;
+
+    mp_set_playlist_entry(mpctx, entry);
 }
 
 bool recover_audio_output(struct MPContext *mpctx)
