@@ -228,7 +228,7 @@ void note_output_healthy(struct MPContext *mpctx, enum stream_type type)
 // output failure was the reason the file ended, and it backs off like every
 // other recovery. Resetting the counter afterwards matches what a successful
 // in-playback recovery does.
-static void recover_idle_reopen(struct MPContext *mpctx)
+void recover_idle_reopen(struct MPContext *mpctx)
 {
     if (mpctx->recover_audio_at <= 0 && mpctx->recover_video_at <= 0)
         return;
