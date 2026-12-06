@@ -86,6 +86,12 @@ static bool vsync_arm_failed;
 static int64_t vsync_announced_period_ns;
 static int64_t vsync_changed_ns;
 
+// The band of display intervals mpv can sensibly sync to, the same one vo.c's
+// check_estimated_display_fps() trusts for a measured interval. Anything
+// outside it is not a refresh rate to schedule frames against.
+#define VSYNC_PERIOD_MIN_NS INT64_C(2500000)  // 400 Hz
+#define VSYNC_PERIOD_MAX_NS INT64_C(50000000) // 20 Hz
+
 static void vsync_stop(void);
 
 // One vsync of the display, on the platform's vsync thread, once per refresh.
@@ -109,14 +115,22 @@ static void vsync_on_frame(long long timestamp, void *data)
     if (OH_NativeVSync_GetPeriod(vsync_conn, &period) != 0 || period <= 0)
         period = 0;
 
-    if (period > 0) {
+    // Only trust a period the core itself would accept. Taking an out-of-band
+    // one is worse than taking none: update_display_fps() turns it straight
+    // into nominal_vsync_interval, which schedules frames. The concrete case
+    // is an LTPO panel idling at a few Hz while playback is paused - a 100 ms
+    // period would become display_fps = 10, num_vsyncs would round to 0, and
+    // every frame would then be dropped once playback resumes, with no flip
+    // left to drive the measurement back up.
+    if (period > 0 && period >= VSYNC_PERIOD_MIN_NS &&
+        period <= VSYNC_PERIOD_MAX_NS) {
         vsync_period_ns = period;
 
         // The core only re-reads the refresh rate when it is told the window
         // state changed, so a rate change has to be announced. The flag is
-        // picked up by the VO thread in vo_ohos_get_vsync(): waking the core
-        // from here would mean taking the core's dispatch lock while holding
-        // this one, and the VO thread takes them in the opposite order.
+        // picked up by the VO thread in vo_ohos_get_vsync(), which keeps this
+        // callback free of any core-facing call: it only touches the statics
+        // above and the platform connection.
         int64_t announced = vsync_announced_period_ns;
         bool first = announced <= 0;
         bool changed = first ||
@@ -145,28 +159,34 @@ static void vsync_on_frame(long long timestamp, void *data)
     mp_mutex_unlock(&vsync_lock);
 }
 
-// Start the clock. Done on first use rather than at init, so that the VO which
-// does not ask for presentation feedback (ohcodec_embed) does not keep a
-// callback running at the refresh rate for nothing.
+// Start the clock, or restart it on the connection that is already there.
+// Done on first use rather than at init, so that the VO which does not ask for
+// presentation feedback (ohcodec_embed) does not keep a callback running at the
+// refresh rate for nothing.
 static void vsync_start(struct vo *vo)
 {
-    // A previous context may not have been torn down (the GPU context is
-    // recreated on reset); never leave a second connection behind.
-    vsync_stop();
-
-    // The name only labels the connection in system traces.
-    static const char name[] = "mpv";
-    OH_NativeVSync *conn =
-        OH_NativeVSync_Create(name, (unsigned int)(sizeof(name) - 1));
     int ret = -1;
 
     mp_mutex_lock(&vsync_lock);
+    // Created once for the life of the process and deliberately never
+    // destroyed. The platform dispatches callbacks on its own vsync thread and
+    // does not synchronise OH_NativeVSync_Destroy() with a callback that is
+    // already being dispatched, so tearing the connection down at VO teardown
+    // can free the receiver underneath that thread. One small object, reused
+    // across VO lifetimes, removes the race instead of narrowing it.
+    if (!vsync_conn) {
+        static const char name[] = "mpv"; // only labels it in system traces
+        vsync_conn = OH_NativeVSync_Create(name,
+                                          (unsigned int)(sizeof(name) - 1));
+    }
+
     // Timestamped even on failure, so a platform without a vsync does not get
     // asked again on every frame.
     vsync_last_arm_ns = mp_time_ns();
-    if (conn) {
+    if (vsync_conn) {
+        // The new generation drops any callback still in flight from the
+        // previous session: it fails the token check and is not re-armed.
         vsync_generation++;
-        vsync_conn = conn;
         vsync_alive = true;
         vsync_period_ns = 0;
         vsync_last_cb_ns = 0;
@@ -175,22 +195,19 @@ static void vsync_start(struct vo *vo)
         vsync_arm_failed = false;
         vsync_announced_period_ns = 0;
         vsync_changed_ns = 0;
-        ret = OH_NativeVSync_RequestFrame(conn, vsync_on_frame,
+        ret = OH_NativeVSync_RequestFrame(vsync_conn, vsync_on_frame,
                                           (void *)vsync_generation);
-        if (ret != 0) {
-            vsync_conn = NULL;
+        if (ret != 0)
             vsync_alive = false;
-        }
     }
     mp_mutex_unlock(&vsync_lock);
 
-    if (!conn) {
+    if (!vsync_conn) {
         MP_VERBOSE(vo, "No vsync clock available, display timing falls back "
                        "to the reported refresh rate.\n");
     } else if (ret != 0) {
         MP_VERBOSE(vo, "Vsync request failed (%d), display timing falls back "
                        "to the reported refresh rate.\n", ret);
-        OH_NativeVSync_Destroy(conn);
     }
 }
 
@@ -211,7 +228,11 @@ static void vsync_ensure(struct vo *vo)
     // until a callback confirms the clock is running again.
     bool stalled = vsync_last_cb_ns <= 0 ||
                    now - vsync_last_cb_ns > MP_TIME_MS_TO_NS(500);
-    bool retry = now - vsync_last_arm_ns > MP_TIME_MS_TO_NS(1000);
+    // mp_time_ns() counts from mp_time_init(), so 0 is not "long ago": without
+    // the first term a VO created in the first second of the process would
+    // wait a full second before the clock is ever started.
+    bool retry = !vsync_last_arm_ns ||
+                 now - vsync_last_arm_ns > MP_TIME_MS_TO_NS(1000);
     if (have_conn && stalled && retry) {
         vsync_last_arm_ns = now;
         vsync_alive = OH_NativeVSync_RequestFrame(vsync_conn, vsync_on_frame,
@@ -223,14 +244,12 @@ static void vsync_ensure(struct vo *vo)
         vsync_start(vo);
 }
 
+// Stop the clock but keep the connection (see vsync_start(): it must never be
+// destroyed while a callback can still be dispatched on it).
 static void vsync_stop(void)
 {
-    OH_NativeVSync *old;
-
     mp_mutex_lock(&vsync_lock);
     vsync_generation++;
-    old = vsync_conn;
-    vsync_conn = NULL;
     vsync_alive = false;
     vsync_period_ns = 0;
     vsync_last_cb_ns = 0;
@@ -241,11 +260,6 @@ static void vsync_stop(void)
     vsync_announced_period_ns = 0;
     vsync_changed_ns = 0;
     mp_mutex_unlock(&vsync_lock);
-
-    // Outside the lock: a callback may already be waiting for it, and that is
-    // the one that must not be left holding a destroyed object.
-    if (old)
-        OH_NativeVSync_Destroy(old);
 }
 
 // The period the panel currently runs at, in ns, or 0 when the clock has not
@@ -292,44 +306,44 @@ void vo_ohos_get_vsync(struct vo *vo, struct vo_vsync_info *info)
     vsync_period_changed = false;
     vsync_arm_failed = false;
 
-    if (period <= 0 || last <= 0) {
-        // Nothing measured yet; the core falls back to its own estimate.
-        mp_mutex_unlock(&vsync_lock);
-        goto done;
-    }
+    int64_t display_time = 0;
 
-    // The next vsync after the last callback is when this frame goes out.
-    int64_t display_time = last + period;
+    if (period > 0 && last > 0) {
+        // The next vsync after the last callback is when this frame goes out.
+        int64_t next = last + period;
 
-    // A gap this large means the clock was stopped (the panel or the app was
-    // suspended). A time from before it would look like one enormous missed
-    // interval, so stay silent for the one frame it takes to catch up.
-    if (now - display_time > 2 * period) {
-        mp_mutex_unlock(&vsync_lock);
-        goto done;
+        if (now - next > 2 * period || next < vsync_reported_ns) {
+            // No usable grid time this frame: the clock stalled (the panel or
+            // the app was suspended), or two flips landed inside one refresh
+            // and both are shown by the same vsync.
+            //
+            // Echo the last reported time rather than leaving the field unset.
+            // Unset makes vo.c substitute mp_time_ns(), which is exactly the
+            // off-grid stamp this clock exists to replace, and it poisons
+            // in->vsync_samples with a phase-random interval. A time that does
+            // not advance instead makes the core take its "did not advance"
+            // branch and reset its timing history - deterministic, and over
+            // within two frames. Never invent a later grid time: that is a
+            // prediction, and the core would schedule into the future on it.
+            display_time = vsync_reported_ns;
+        } else {
+            vsync_reported_ns = next;
+            display_time = next;
+        }
     }
-
-    // Two flips can land inside one refresh while the renderer catches up after
-    // a stall; both are shown by the same vsync. Report that vsync for both:
-    // the core drops its timing history when a time does not advance, which
-    // costs two frames, but the alternative - inventing a later grid time - is
-    // a prediction, and the core would start scheduling into the future on it.
-    if (display_time < vsync_reported_ns) {
-        mp_mutex_unlock(&vsync_lock);
-        goto done;
-    }
-    vsync_reported_ns = display_time;
 
     mp_mutex_unlock(&vsync_lock);
 
-    info->last_queue_display_time = display_time;
-    info->vsync_duration = period;
-    // The interval is all --video-sync=display-* needs. How many refreshes a
-    // frame waited is not reported by the swapchain, and guessing would be
-    // worse than saying nothing.
-    info->skipped_vsyncs = -1;
-
-done:
+    if (display_time > 0) {
+        info->last_queue_display_time = display_time;
+        info->vsync_duration = period;
+        // The interval is all --video-sync=display-* needs. How many refreshes
+        // a frame waited is not reported by the swapchain, and guessing would
+        // be worse than saying nothing.
+        info->skipped_vsyncs = -1;
+    }
+    // Otherwise nothing has been measured yet, or the clock is dead; the core
+    // falls back to its own estimate for that frame.
     // Announced from the VO thread, which is where vo_event() is meant to be
     // called from: the core then re-reads the refresh rate through
     // VOCTRL_GET_DISPLAY_FPS, and that is what makes a rate change take effect.
@@ -724,9 +738,9 @@ OHNativeWindow *vo_ohos_native_window(struct vo *vo)
  * That silent degradation is why --display-fps-override used to be the only
  * way to make those modes do anything on HarmonyOS.
  *
- * Reported in whole Hz, which is what the platform exposes; the panel may run
- * at a rate the API does not distinguish (120 vs 119.88), and mpv's own
- * vsync measurement refines it from there.
+ * Prefers the measured vsync period, so this is a fractional rate (60.0000024
+ * rather than 60) once the clock has ticked; the display manager can only
+ * report whole Hz and only its *default* rate.
  */
 double vo_ohos_display_fps(struct vo *vo)
 {

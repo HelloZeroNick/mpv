@@ -509,6 +509,14 @@ if features['ohos']
     native_vsync = cc.find_library('native_vsync', required: false)
     have_native_vsync = native_vsync.found() and cc.has_header(
         'native_vsync/native_vsync.h')
+    if not have_native_vsync
+        # Never fall back silently: without this library the display timing
+        # uses the reported refresh rate instead of the real one, and
+        # --video-sync=display-* can run away. That is a user-visible
+        # regression which is very hard to trace back to a build dependency.
+        warning('native_vsync not found: display timing falls back to the ' +
+                'reported refresh rate')
+    endif
     features += {'native-vsync': have_native_vsync}
     if have_native_vsync
         dependencies += native_vsync
