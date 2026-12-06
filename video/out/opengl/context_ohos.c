@@ -80,6 +80,11 @@ static void ohos_swap_buffers(struct ra_ctx *ctx)
     }
 }
 
+static void ohos_get_vsync(struct ra_ctx *ctx, struct vo_vsync_info *info)
+{
+    vo_ohos_get_vsync(ctx->vo, info);
+}
+
 static void ohos_uninit(struct ra_ctx *ctx)
 {
     struct priv *p = ctx->priv;
@@ -133,6 +138,7 @@ static bool ohos_init(struct ra_ctx *ctx)
     struct ra_ctx_params params = {
         .preferred_csp = ohos_preferred_csp,
         .set_color = ohos_set_color,
+        .get_vsync = ohos_get_vsync,
         .swap_buffers = ohos_swap_buffers,
     };
 

@@ -25,6 +25,7 @@
 
 struct vo;
 struct vo_frame;
+struct vo_vsync_info;
 struct mp_image_params;
 struct pl_color_map_params;
 
@@ -50,6 +51,13 @@ OHNativeWindow *vo_ohos_native_window(struct vo *vo);
 // get one. Queried on each call rather than cached, because the panel rate
 // follows content (VRR) and power state.
 double vo_ohos_display_fps(struct vo *vo);
+
+// Presentation feedback for the frame just flipped: when the display will show
+// it, and how long one display refresh takes. Answers the swapchain's
+// get_vsync, which is what tells the core the real frame interval. Without it
+// vo.c stamps every flip with mp_time_ns() and measures the draw time instead
+// of the display grid.
+void vo_ohos_get_vsync(struct vo *vo, struct vo_vsync_info *info);
 
 bool vo_ohos_ensure_surface_size(struct vo *vo, int *w, int *h);
 struct pl_color_space vo_ohos_preferred_csp(struct vo *vo);

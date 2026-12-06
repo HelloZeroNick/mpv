@@ -500,6 +500,19 @@ if features['ohos']
     # stay disabled, exactly as before.
     features += {'native-display-manager': cc.has_header(
         'window_manager/oh_display_manager.h')}
+    # The display's vsync clock (API 10+), used as presentation feedback: it is
+    # the only source that says when a frame is actually shown and how long a
+    # refresh lasts. Without it mpv measures its own draw time instead, and
+    # --video-sync=display-* runs away on a swapchain that does not throttle.
+    # Optional like the display manager above, but gated on the library as well
+    # so a half-present SDK cannot end up with the header but no symbols.
+    native_vsync = cc.find_library('native_vsync', required: false)
+    have_native_vsync = native_vsync.found() and cc.has_header(
+        'native_vsync/native_vsync.h')
+    features += {'native-vsync': have_native_vsync}
+    if have_native_vsync
+        dependencies += native_vsync
+    endif
     sources += files('audio/out/ao_ohaudio.c',
                      'video/out/ohos_common.c',
                      'video/out/ohos_hdr_vivid.c',

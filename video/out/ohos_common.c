@@ -24,11 +24,19 @@
 #include <libplacebo/shaders/colorspace.h>
 #include <libplacebo/tone_mapping.h>
 
+#include "osdep/threads.h"
+#include "osdep/timer.h"
+
 #include "ohos_common.h"
 #include "ohos_hdr_vivid.h"
 #include "common/msg.h"
 #include "video/mp_image.h"
 #include "vo.h"
+
+// Vsync clock; see the comment above vsync_lock below.
+#if HAVE_NATIVE_VSYNC
+#include <native_vsync/native_vsync.h>
+#endif
 
 // Display refresh rate for VOCTRL_GET_DISPLAY_FPS; see vo_ohos_display_fps().
 // Guarded so a build whose SDK predates API 12 and has no display manager
@@ -36,6 +44,322 @@
 // VO_NOTIMPL-ish behaviour and display-synced modes stay off.
 #if HAVE_NATIVE_DISPLAY_MANAGER
 #include <window_manager/oh_display_manager.h>
+#endif
+
+#if HAVE_NATIVE_VSYNC
+/*
+ * The vsync clock.
+ *
+ * This is the only source of truth about when the display actually shows a
+ * frame, and therefore the only thing that can tell mpv the real frame
+ * interval. Without it vo.c falls back to "make up some crap": it stamps each
+ * flip with mp_time_ns() and measures the interval between *flips* instead of
+ * between *vsyncs*. That is harmless as long as the swapchain throttles to the
+ * display, but the HarmonyOS Vulkan surface does not - mpv then flips as fast
+ * as it can draw (measured: ~320 Hz on a 60 Hz panel), the measured interval
+ * collapses to the draw time, and vo.c's estimated-display-fps adopts that as
+ * the refresh rate and schedules frames every 3 ms. The renderer then has no
+ * reason to slow down, so the loop is self-consistent and pins itself there,
+ * which is what made --video-sync=display-resample run away.
+ *
+ * The connection and the clock it feeds are process-wide on purpose: the
+ * platform may dispatch a callback while the VO is being torn down, so the
+ * callback must not touch memory owned by the VO. It only reads and writes the
+ * statics below, and the generation token drops callbacks that belong to a
+ * session that has already been stopped.
+ */
+static mp_static_mutex vsync_lock = MP_STATIC_MUTEX_INITIALIZER;
+static OH_NativeVSync *vsync_conn;
+static bool vsync_alive;
+static uintptr_t vsync_generation;
+static int64_t vsync_period_ns;
+static int64_t vsync_last_cb_ns;
+static int64_t vsync_last_arm_ns;
+static int64_t vsync_reported_ns;
+// Set by the callback, consumed by the VO thread; see vo_ohos_get_vsync().
+static bool vsync_period_changed;
+static bool vsync_arm_failed;
+// The period last announced to the core, and when. Compared against instead of
+// the previous measurement so that a rate-limited change is not forgotten, and
+// so that a period which jitters around the threshold does not wake the core on
+// every frame.
+static int64_t vsync_announced_period_ns;
+static int64_t vsync_changed_ns;
+
+static void vsync_stop(void);
+
+// One vsync of the display, on the platform's vsync thread, once per refresh.
+static void vsync_on_frame(long long timestamp, void *data)
+{
+    // The platform timestamp is on a clock mpv does not otherwise use. The
+    // time of the callback on mpv's own clock is the same instant, and the
+    // dispatch delay is small and constant, so it cancels out of the intervals
+    // this clock is used for.
+    (void)timestamp;
+
+    mp_mutex_lock(&vsync_lock);
+    if (!vsync_conn || !vsync_alive || (uintptr_t)data != vsync_generation) {
+        // Dispatched before the connection was stopped.
+        mp_mutex_unlock(&vsync_lock);
+        return;
+    }
+
+    int64_t now = mp_time_ns();
+    long long period = 0;
+    if (OH_NativeVSync_GetPeriod(vsync_conn, &period) != 0 || period <= 0)
+        period = 0;
+
+    if (period > 0) {
+        vsync_period_ns = period;
+
+        // The core only re-reads the refresh rate when it is told the window
+        // state changed, so a rate change has to be announced. The flag is
+        // picked up by the VO thread in vo_ohos_get_vsync(): waking the core
+        // from here would mean taking the core's dispatch lock while holding
+        // this one, and the VO thread takes them in the opposite order.
+        int64_t announced = vsync_announced_period_ns;
+        bool first = announced <= 0;
+        bool changed = first ||
+            period > announced + announced / 20 ||
+            period < announced - announced / 20;
+        // Rate-limited: the period is noisy for a few frames around a switch,
+        // and each announcement costs a core wakeup.
+        if (changed && (first ||
+                        now - vsync_changed_ns > MP_TIME_MS_TO_NS(200))) {
+            vsync_period_changed = true;
+            vsync_announced_period_ns = period;
+            vsync_changed_ns = now;
+        }
+    }
+    vsync_last_cb_ns = now;
+
+    // One request covers exactly one vsync, so the clock only keeps running
+    // while it is re-armed from inside the callback.
+    if (OH_NativeVSync_RequestFrame(vsync_conn, vsync_on_frame, data) != 0) {
+        // The connection itself is still valid; vsync_stop() destroys it. Only
+        // stop trusting the clock, so that a stale period is never reported.
+        vsync_alive = false;
+        vsync_arm_failed = true;
+    }
+
+    mp_mutex_unlock(&vsync_lock);
+}
+
+// Start the clock. Done on first use rather than at init, so that the VO which
+// does not ask for presentation feedback (ohcodec_embed) does not keep a
+// callback running at the refresh rate for nothing.
+static void vsync_start(struct vo *vo)
+{
+    // A previous context may not have been torn down (the GPU context is
+    // recreated on reset); never leave a second connection behind.
+    vsync_stop();
+
+    // The name only labels the connection in system traces.
+    static const char name[] = "mpv";
+    OH_NativeVSync *conn =
+        OH_NativeVSync_Create(name, (unsigned int)(sizeof(name) - 1));
+    int ret = -1;
+
+    mp_mutex_lock(&vsync_lock);
+    // Timestamped even on failure, so a platform without a vsync does not get
+    // asked again on every frame.
+    vsync_last_arm_ns = mp_time_ns();
+    if (conn) {
+        vsync_generation++;
+        vsync_conn = conn;
+        vsync_alive = true;
+        vsync_period_ns = 0;
+        vsync_last_cb_ns = 0;
+        vsync_reported_ns = 0;
+        vsync_period_changed = false;
+        vsync_arm_failed = false;
+        vsync_announced_period_ns = 0;
+        vsync_changed_ns = 0;
+        ret = OH_NativeVSync_RequestFrame(conn, vsync_on_frame,
+                                          (void *)vsync_generation);
+        if (ret != 0) {
+            vsync_conn = NULL;
+            vsync_alive = false;
+        }
+    }
+    mp_mutex_unlock(&vsync_lock);
+
+    if (!conn) {
+        MP_VERBOSE(vo, "No vsync clock available, display timing falls back "
+                       "to the reported refresh rate.\n");
+    } else if (ret != 0) {
+        MP_VERBOSE(vo, "Vsync request failed (%d), display timing falls back "
+                       "to the reported refresh rate.\n", ret);
+        OH_NativeVSync_Destroy(conn);
+    }
+}
+
+// Keep the clock running. One request covers exactly one vsync, and the
+// platform drops pending requests when the app is suspended, so the clock can
+// go quiet without ever reporting an error: staleness has to be detected here
+// rather than waited for in the callback. A failed re-arm stops it on purpose,
+// and is retried the same way. Rate-limited so that a platform with no working
+// vsync is not asked again on every frame.
+static void vsync_ensure(struct vo *vo)
+{
+    int64_t now = mp_time_ns();
+
+    mp_mutex_lock(&vsync_lock);
+    bool have_conn = vsync_conn != NULL;
+    // Nothing has ticked for many refreshes: suspended, or stopped after a
+    // failed re-arm. Either way the last known period is no longer trustworthy
+    // until a callback confirms the clock is running again.
+    bool stalled = vsync_last_cb_ns <= 0 ||
+                   now - vsync_last_cb_ns > MP_TIME_MS_TO_NS(500);
+    bool retry = now - vsync_last_arm_ns > MP_TIME_MS_TO_NS(1000);
+    if (have_conn && stalled && retry) {
+        vsync_last_arm_ns = now;
+        vsync_alive = OH_NativeVSync_RequestFrame(vsync_conn, vsync_on_frame,
+                                                  (void *)vsync_generation) == 0;
+    }
+    mp_mutex_unlock(&vsync_lock);
+
+    if (!have_conn && retry)
+        vsync_start(vo);
+}
+
+static void vsync_stop(void)
+{
+    OH_NativeVSync *old;
+
+    mp_mutex_lock(&vsync_lock);
+    vsync_generation++;
+    old = vsync_conn;
+    vsync_conn = NULL;
+    vsync_alive = false;
+    vsync_period_ns = 0;
+    vsync_last_cb_ns = 0;
+    vsync_last_arm_ns = 0;
+    vsync_reported_ns = 0;
+    vsync_period_changed = false;
+    vsync_arm_failed = false;
+    vsync_announced_period_ns = 0;
+    vsync_changed_ns = 0;
+    mp_mutex_unlock(&vsync_lock);
+
+    // Outside the lock: a callback may already be waiting for it, and that is
+    // the one that must not be left holding a destroyed object.
+    if (old)
+        OH_NativeVSync_Destroy(old);
+}
+
+// The period the panel currently runs at, in ns, or 0 when the clock has not
+// delivered a callback yet. The last measured value survives a stall on
+// purpose: the panel keeps its rate across a suspend, and the 120 Hz default
+// the display manager reports is exactly the wrong answer for a 60 Hz panel.
+// Only vsync_stop() clears it, because then nothing is being measured at all.
+static int64_t vsync_period(void)
+{
+    mp_mutex_lock(&vsync_lock);
+    int64_t period = vsync_period_ns;
+    mp_mutex_unlock(&vsync_lock);
+    return period;
+}
+
+/*
+ * Presentation feedback, for vo_vsync_info.
+ *
+ * vo.c only ever uses the *difference* between two of these times, so what
+ * matters is that they land on the display's vsync grid: then the measured
+ * interval is one period (or a multiple, when a vsync was actually missed),
+ * instead of the time the renderer happened to take. That is the whole
+ * difference between "this frame was shown now" and "we finished drawing now",
+ * and it is what keeps --video-sync=display-resample from chasing the draw
+ * time.
+ *
+ * Deliberately built on mp_time_ns() rather than the callback's timestamp: the
+ * platform stamp is on a clock mpv does not use anywhere else, and mixing the
+ * two domains would put every derived target on the wrong timeline.
+ */
+void vo_ohos_get_vsync(struct vo *vo, struct vo_vsync_info *info)
+{
+    vsync_ensure(vo);
+
+    int64_t now = mp_time_ns();
+
+    mp_mutex_lock(&vsync_lock);
+
+    int64_t period = vsync_alive ? vsync_period_ns : 0;
+    int64_t last = vsync_alive ? vsync_last_cb_ns : 0;
+
+    bool changed = vsync_period_changed;
+    bool failed = vsync_arm_failed;
+    vsync_period_changed = false;
+    vsync_arm_failed = false;
+
+    if (period <= 0 || last <= 0) {
+        // Nothing measured yet; the core falls back to its own estimate.
+        mp_mutex_unlock(&vsync_lock);
+        goto done;
+    }
+
+    // The next vsync after the last callback is when this frame goes out.
+    int64_t display_time = last + period;
+
+    // A gap this large means the clock was stopped (the panel or the app was
+    // suspended). A time from before it would look like one enormous missed
+    // interval, so stay silent for the one frame it takes to catch up.
+    if (now - display_time > 2 * period) {
+        mp_mutex_unlock(&vsync_lock);
+        goto done;
+    }
+
+    // Two flips can land inside one refresh while the renderer catches up after
+    // a stall; both are shown by the same vsync. Report that vsync for both:
+    // the core drops its timing history when a time does not advance, which
+    // costs two frames, but the alternative - inventing a later grid time - is
+    // a prediction, and the core would start scheduling into the future on it.
+    if (display_time < vsync_reported_ns) {
+        mp_mutex_unlock(&vsync_lock);
+        goto done;
+    }
+    vsync_reported_ns = display_time;
+
+    mp_mutex_unlock(&vsync_lock);
+
+    info->last_queue_display_time = display_time;
+    info->vsync_duration = period;
+    // The interval is all --video-sync=display-* needs. How many refreshes a
+    // frame waited is not reported by the swapchain, and guessing would be
+    // worse than saying nothing.
+    info->skipped_vsyncs = -1;
+
+done:
+    // Announced from the VO thread, which is where vo_event() is meant to be
+    // called from: the core then re-reads the refresh rate through
+    // VOCTRL_GET_DISPLAY_FPS, and that is what makes a rate change take effect.
+    if (changed)
+        vo_event(vo, VO_EVENT_WIN_STATE);
+    if (failed)
+        MP_WARN(vo, "Vsync re-arm failed, display timing falls back to the "
+                    "reported refresh rate.\n");
+}
+#else
+static void vsync_stop(void)
+{
+}
+static void vsync_ensure(struct vo *vo)
+{
+    // Said once: without the library there is nothing to retry.
+    static bool said;
+    if (!said) {
+        said = true;
+        MP_VERBOSE(vo, "Built without native_vsync, display timing falls back "
+                       "to the reported refresh rate.\n");
+    }
+}
+static int64_t vsync_period(void)
+{
+    return 0;
+}
+void vo_ohos_get_vsync(struct vo *vo, struct vo_vsync_info *info)
+{
+}
 #endif
 
 struct vo_ohos_state {
@@ -376,6 +700,8 @@ void vo_ohos_uninit(struct vo *vo)
     if (!ctx)
         return;
 
+    vsync_stop();
+
     if (ctx->native_window)
         OH_NativeWindow_DestroyNativeWindow(ctx->native_window);
 
@@ -404,6 +730,15 @@ OHNativeWindow *vo_ohos_native_window(struct vo *vo)
  */
 double vo_ohos_display_fps(struct vo *vo)
 {
+    // The vsync clock is the only source that follows the panel: the display
+    // manager reports the display's *default* rate, which on an LTPO panel is
+    // the maximum (120) even while the panel is running at 60, and using that
+    // makes every frame schedule land on the wrong grid.
+    vsync_ensure(vo);
+    int64_t period = vsync_period();
+    if (period > 0)
+        return 1e9 / period;
+
 #if HAVE_NATIVE_DISPLAY_MANAGER
     uint32_t rate = 0;
     NativeDisplayManager_ErrorCode err =
